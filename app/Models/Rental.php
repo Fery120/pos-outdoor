@@ -30,6 +30,8 @@ class Rental extends Model
         'late_fee',
         'damage_fee',
         'grand_total',
+        'waived_amount',
+        'waiver_reason',
         'deposit_amount',
         'collateral_type',
         'collateral_note',
@@ -60,6 +62,7 @@ class Rental extends Model
             'late_fee' => 'integer',
             'damage_fee' => 'integer',
             'grand_total' => 'integer',
+            'waived_amount' => 'integer',
             'deposit_amount' => 'integer',
         ];
     }

@@ -2,12 +2,20 @@
 
 namespace Database\Seeders;
 
+use App\Enums\CollateralType;
+use App\Enums\PaymentMethod;
+use App\Enums\PaymentType;
+use App\Enums\RentalStatus;
 use App\Enums\UserRole;
 use App\Models\Category;
 use App\Models\Customer;
 use App\Models\Item;
+use App\Models\Payment;
+use App\Models\Rental;
+use App\Models\RentalItem;
 use App\Models\User;
 use Illuminate\Database\Seeder;
+use Illuminate\Support\Carbon;
 use RuntimeException;
 
 class DemoSeeder extends Seeder
@@ -124,14 +132,137 @@ class DemoSeeder extends Seeder
             ['Joko Kurniawan', '081200000010'],
         ];
 
+        $demoCustomers = collect();
         foreach ($customers as [$name, $phone]) {
-            Customer::firstOrCreate(
+            $demoCustomers->push(Customer::firstOrCreate(
                 ['phone' => $phone],
                 [
                     'name' => $name,
                     'address' => 'Bandung',
                     'national_id' => null,
                     'notes' => null,
+                ],
+            ));
+        }
+
+        $cashier = User::query()->where('email', 'kasir.demo@outdoor.local')->firstOrFail();
+        $admin = User::query()->where('role', UserRole::Admin)->where('is_active', true)->firstOrFail();
+        $demoItems = Item::query()->whereIn('code', ['TEN-001', 'BAG-002', 'SLP-001'])->get()->keyBy('code');
+        $now = now();
+
+        $this->seedRental(
+            'RNT-DEMO-ACTIVE',
+            $demoCustomers[0],
+            $cashier,
+            RentalStatus::Active,
+            $now->copy()->subDay(),
+            $now->copy()->addDay(),
+            [['item' => $demoItems['TEN-001'], 'qty' => 1]],
+            [
+                ['type' => PaymentType::Payment, 'method' => PaymentMethod::Cash, 'amount' => 75000, 'paid_at' => $now->copy()->subDay()],
+                ['type' => PaymentType::DepositIn, 'method' => PaymentMethod::Cash, 'amount' => 20000, 'paid_at' => $now->copy()->subDay()],
+            ],
+        );
+
+        $this->seedRental(
+            'RNT-DEMO-OVERDUE',
+            $demoCustomers[1],
+            $cashier,
+            RentalStatus::Active,
+            $now->copy()->subDays(4),
+            $now->copy()->subDay(),
+            [['item' => $demoItems['BAG-002'], 'qty' => 1]],
+            [
+                ['type' => PaymentType::Payment, 'method' => PaymentMethod::Transfer, 'amount' => 90000, 'paid_at' => $now->copy()->subDays(4)],
+                ['type' => PaymentType::DepositIn, 'method' => PaymentMethod::Transfer, 'amount' => 20000, 'paid_at' => $now->copy()->subDays(4)],
+            ],
+        );
+
+        $this->seedRental(
+            'RNT-DEMO-RETURNED',
+            $demoCustomers[2],
+            $admin,
+            RentalStatus::Returned,
+            $now->copy()->subDays(5),
+            $now->copy()->subDays(3),
+            [['item' => $demoItems['SLP-001'], 'qty' => 2]],
+            [
+                ['type' => PaymentType::Payment, 'method' => PaymentMethod::Qris, 'amount' => 120000, 'paid_at' => $now->copy()->subDays(5)],
+                ['type' => PaymentType::DepositIn, 'method' => PaymentMethod::Cash, 'amount' => 20000, 'paid_at' => $now->copy()->subDays(5)],
+                ['type' => PaymentType::DepositRefund, 'method' => PaymentMethod::Cash, 'amount' => 20000, 'paid_at' => $now->copy()->subDays(3)],
+            ],
+        );
+    }
+
+    /**
+     * @param  array<int, array{item: Item, qty: int}>  $lines
+     * @param  array<int, array{type: PaymentType, method: PaymentMethod, amount: int, paid_at: Carbon}>  $payments
+     */
+    private function seedRental(
+        string $code,
+        Customer $customer,
+        User $user,
+        RentalStatus $status,
+        Carbon $startAt,
+        Carbon $dueAt,
+        array $lines,
+        array $payments,
+    ): void {
+        $durationDays = max(1, intdiv($dueAt->getTimestamp() - $startAt->getTimestamp(), 86400));
+        $subtotal = 0;
+        foreach ($lines as $line) {
+            $subtotal += $line['item']->daily_price * $line['qty'] * $durationDays;
+        }
+
+        $rental = Rental::updateOrCreate(
+            ['code' => $code],
+            [
+                'customer_id' => $customer->id,
+                'user_id' => $user->id,
+                'status' => $status,
+                'start_at' => $startAt,
+                'due_at' => $dueAt,
+                'returned_at' => $status === RentalStatus::Returned ? $dueAt : null,
+                'duration_days' => $durationDays,
+                'subtotal' => $subtotal,
+                'discount' => 0,
+                'late_fee' => 0,
+                'damage_fee' => 0,
+                'grand_total' => $subtotal + 20000,
+                'deposit_amount' => 20000,
+                'collateral_type' => CollateralType::Ktp,
+                'collateral_note' => null,
+                'consent_at' => $startAt,
+                'collateral_returned_at' => $status === RentalStatus::Returned ? $dueAt : null,
+                'notes' => 'Transaksi contoh untuk pengujian manual.',
+            ],
+        );
+
+        foreach ($lines as $line) {
+            RentalItem::updateOrCreate(
+                ['rental_id' => $rental->id, 'item_id' => $line['item']->id],
+                [
+                    'qty' => $line['qty'],
+                    'daily_price' => $line['item']->daily_price,
+                    'days' => $durationDays,
+                    'line_total' => $line['item']->daily_price * $line['qty'] * $durationDays,
+                    'lost_qty' => 0,
+                    'damage_fee' => 0,
+                ],
+            );
+        }
+
+        foreach ($payments as $payment) {
+            Payment::updateOrCreate(
+                [
+                    'rental_id' => $rental->id,
+                    'type' => $payment['type'],
+                    'method' => $payment['method'],
+                ],
+                [
+                    'user_id' => $user->id,
+                    'amount' => $payment['amount'],
+                    'paid_at' => $payment['paid_at'],
                 ],
             );
         }
